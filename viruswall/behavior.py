@@ -76,6 +76,44 @@ class ProcessMonitor:
     def snapshot(self) -> list[ProcessInfo]:
         return self.provider()
 
+    def terminate(self, pid: int, *, force: bool = False) -> dict:
+        """Завершить процесс мягко (SIGTERM) или принудительно (SIGKILL)."""
+        if pid <= 1:
+            raise ValueError("Завершение системного процесса запрещено")
+        if pid == os.getpid():
+            raise ValueError("Нельзя завершить собственный процесс приложения")
+        try:
+            import psutil
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError("Для управления процессами установите psutil") from exc
+        try:
+            process = psutil.Process(pid)
+            name = process.name()
+            try:
+                exe = process.exe()
+            except (psutil.AccessDenied, OSError):
+                exe = None
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+            try:
+                process.wait(timeout=3)
+                terminated = True
+            except psutil.TimeoutExpired:
+                terminated = False
+        except psutil.NoSuchProcess as exc:
+            raise ValueError(f"Процесс {pid} уже завершён") from exc
+        except psutil.AccessDenied as exc:
+            raise PermissionError(f"Недостаточно прав для завершения процесса {pid}; "
+                                  "для чужого процесса нужен root") from exc
+        except psutil.Error as exc:
+            raise RuntimeError(f"Не удалось завершить процесс {pid}: {exc}") from exc
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError(f"Не удалось завершить процесс {pid}: {exc}") from exc
+        return {"pid": pid, "name": name, "exe": exe, "force": force,
+                "terminated": terminated}
+
     def new_processes(self) -> list[ProcessInfo]:
         new, _ = self.update_snapshot()
         return new

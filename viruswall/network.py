@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import asdict, dataclass
 import ipaddress
+import os
 import socket
 import time
-from typing import Iterable
 
 from .models import Finding, now_utc
 
@@ -52,30 +52,195 @@ def list_interfaces() -> dict[str, list[str]]:
     return result
 
 
-def list_connections() -> list[ConnectionInfo]:
-    """Список доступных ОС соединений; направление не всегда определимо."""
-    import psutil
+@dataclass(frozen=True)
+class ConnectionScan:
+    """Результат опроса соединений с признаком ограниченного доступа."""
+
+    connections: list[ConnectionInfo]
+    degraded: bool = False
+    message: str = ""
+
+
+_TCP_STATES = {
+    "01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2", "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT",
+    "09": "LAST_ACK", "0A": "LISTEN", "0B": "CLOSING", "0C": "NEW_SYN_RECV",
+}
+
+
+def _infer_direction(proto: str, status: str, local: tuple[str, int],
+                     remote: tuple[str, int] | None, listeners: set[tuple[str, int]]) -> str:
+    if status == "LISTEN":
+        return "listening"
+    # Направление established TCP выводится по локальному слушающему порту.
+    if proto == "tcp" and remote and status == "ESTABLISHED":
+        return ("inbound_inferred"
+                if (local[0], local[1]) in listeners
+                or ("0.0.0.0", local[1]) in listeners
+                or ("::", local[1]) in listeners
+                else "outbound_inferred")
+    return "unknown"
+
+
+def _connection_from_psutil(item, listeners: set[tuple[str, int]],
+                            pid_override: int | None = None) -> ConnectionInfo | None:
+    local = item.laddr
+    if not local:
+        return None
+    remote = item.raddr
+    local_pair = (local.ip, local.port)
+    remote_pair = (remote.ip, remote.port) if remote else None
+    proto = "tcp" if item.type == socket.SOCK_STREAM else "udp"
+    status = item.status or "NONE"
+    return ConnectionInfo(proto, local_pair[0], local_pair[1],
+                          remote_pair[0] if remote_pair else None,
+                          remote_pair[1] if remote_pair else None,
+                          status, item.pid if pid_override is None else pid_override,
+                          _infer_direction(proto, status, local_pair, remote_pair, listeners),
+                          now_utc())
+
+
+def _connections_from_psutil(pairs) -> list[ConnectionInfo]:
+    pairs = list(pairs)
+    listeners = {(item.laddr.ip, item.laddr.port) for item, _ in pairs
+                 if item.type == socket.SOCK_STREAM and item.status == "LISTEN" and item.laddr}
     found = []
+    for item, pid_override in pairs:
+        info = _connection_from_psutil(item, listeners, pid_override)
+        if info is not None:
+            found.append(info)
+    return found
+
+
+def _dedupe(connections: list[ConnectionInfo]) -> list[ConnectionInfo]:
+    seen = set()
+    unique = []
+    for item in connections:
+        key = (item.protocol, item.local_ip, item.local_port, item.remote_ip,
+               item.remote_port, item.pid, item.state)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def _proc_address(value: str, family: int) -> tuple[str, int] | None:
+    try:
+        raw, port_hex = value.split(":")
+        raw_bytes = bytes.fromhex(raw)
+        port = int(port_hex, 16)
+        if family == socket.AF_INET:
+            ip = socket.inet_ntoa(raw_bytes[::-1])
+        else:
+            ip = socket.inet_ntop(socket.AF_INET6,
+                                  b"".join(raw_bytes[index:index + 4][::-1]
+                                           for index in range(0, 16, 4)))
+        return ip, port
+    except (ValueError, OSError):
+        return None
+
+
+def _proc_net_connections() -> list[ConnectionInfo]:
+    """Резервный разбор /proc/net на Linux: соединения видны без root, PID может отсутствовать."""
+    if not os.path.isdir("/proc/net"):
+        return []
+    entries: list[tuple[str, str, tuple[str, int], tuple[str, int] | None]] = []
+    sources = (("tcp", socket.AF_INET, True), ("tcp6", socket.AF_INET6, True),
+               ("udp", socket.AF_INET, False), ("udp6", socket.AF_INET6, False))
+    for name, family, is_tcp in sources:
+        try:
+            with open(f"/proc/net/{name}", encoding="ascii", errors="replace") as stream:
+                next(stream, None)
+                for line in stream:
+                    fields = line.split()
+                    if len(fields) < 4:
+                        continue
+                    local = _proc_address(fields[1], family)
+                    if local is None:
+                        continue
+                    remote = _proc_address(fields[2], family)
+                    if remote is not None and remote[1] == 0:
+                        remote = None
+                    state = _TCP_STATES.get(fields[3].upper(), fields[3].upper()) if is_tcp else "NONE"
+                    entries.append(("tcp" if is_tcp else "udp", state, local, remote))
+        except OSError:
+            continue
+    listeners = {local for proto, state, local, _ in entries
+                 if proto == "tcp" and state == "LISTEN"}
+    return [ConnectionInfo(proto, local[0], local[1],
+                           remote[0] if remote else None,
+                           remote[1] if remote else None,
+                           state, None,
+                           _infer_direction(proto, state, local, remote, listeners),
+                           now_utc())
+            for proto, state, local, remote in entries]
+
+
+def _connections_from_processes() -> list[ConnectionInfo]:
+    """Собрать соединения доступных процессов, если глобальный список запрещён ОС."""
+    import psutil
+    pairs = []
+    for process in psutil.process_iter(["pid"]):
+        try:
+            getter = getattr(process, "net_connections", None) or process.connections
+            items = getter(kind="inet")
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+        pairs.extend((item, process.pid) for item in items)
+    return _connections_from_psutil(pairs)
+
+
+def scan_connections() -> ConnectionScan:
+    """Опрос соединений: psutil, затем /proc/net и доступные процессы без root."""
+    try:
+        import psutil
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("Для мониторинга сети установите psutil") from exc
     try:
         connections = psutil.net_connections(kind="inet")
+        return ConnectionScan(_dedupe(_connections_from_psutil((item, None) for item in connections)))
     except (psutil.AccessDenied, PermissionError) as exc:
-        raise PermissionError("ОС запретила просмотр сетевых соединений") from exc
-    listeners = {(item.laddr.ip, item.laddr.port) for item in connections
-                 if item.type == socket.SOCK_STREAM and item.status == "LISTEN" and item.laddr}
-    for item in connections:
-        local = item.laddr
-        if not local:
-            continue
-        remote = item.raddr
-        proto = "tcp" if item.type == socket.SOCK_STREAM else "udp"
-        # Направление established TCP выводится по локальному слушающему порту.
-        direction = "listening" if item.status == "LISTEN" else "unknown"
-        if proto == "tcp" and remote and item.status == "ESTABLISHED":
-            direction = "inbound_inferred" if (local.ip, local.port) in listeners or ("0.0.0.0", local.port) in listeners or ("::", local.port) in listeners else "outbound_inferred"
-        found.append(ConnectionInfo(proto, local.ip, local.port, remote.ip if remote else None,
-                                    remote.port if remote else None, item.status, item.pid,
-                                    direction, now_utc()))
-    return found
+        fallback_error = exc
+    for loader, message in (
+        (_proc_net_connections,
+         "ОС ограничила глобальный список соединений: показаны сокеты из /proc/net; PID недоступен без root"),
+        (_connections_from_processes,
+         "ОС ограничила глобальный список соединений: показаны только доступные процессы; для полного списка нужен root"),
+    ):
+        try:
+            found = _dedupe(loader())
+        except (OSError, RuntimeError):
+            found = []
+        if found:
+            return ConnectionScan(found, True, message)
+    raise PermissionError("ОС запретила просмотр сетевых соединений; для полного списка нужен root") from fallback_error
+
+
+def list_connections() -> list[ConnectionInfo]:
+    """Список доступных ОС соединений; направление не всегда определимо."""
+    result = scan_connections()
+    return result.connections
+
+
+def capture_privilege_hint() -> str:
+    """Короткая подсказка о правах, необходимых для захвата пакетов."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+        return "" if is_admin else ("Для захвата пакетов в Windows нужны права администратора "
+                                    "и установленный Npcap.")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return ""
+    platform = os.uname().sysname if hasattr(os, "uname") else ""
+    if platform == "Linux":
+        return ("Для захвата пакетов нужны права root или capability CAP_NET_RAW; "
+                "список соединений при этом остаётся доступным. Запустите приложение через sudo "
+                "или выдайте право захвата Python: sudo setcap cap_net_raw,cap_net_admin+eip <python>.")
+    return ("Для захвата пакетов нужны повышенные права (root или права BPF); "
+            "список соединений при этом остаётся доступным. Запустите приложение через sudo.")
 
 
 def parse_packet(packet) -> PacketInfo | None:
@@ -111,7 +276,10 @@ def capture_packets(interface: str, count: int = 20, timeout: float = 5.0) -> li
         packets = sniff(iface=interface, count=count, timeout=timeout, store=True, promisc=False,
                         filter="ip or ip6")
     except (OSError, PermissionError, Scapy_Exception) as exc:
-        raise PermissionError("Захват пакетов недоступен с текущими правами или без драйвера") from exc
+        hint = capture_privilege_hint()
+        detail = f" {hint}" if hint else ""
+        raise PermissionError("Захват пакетов недоступен с текущими правами или без драйвера."
+                              f"{detail}") from exc
     return [info for packet in packets if (info := parse_packet(packet)) is not None]
 
 

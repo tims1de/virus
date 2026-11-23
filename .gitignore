@@ -13,3 +13,12 @@ build/
 /quarantine/
 /viruswall.lock
 /events.jsonl
+
+# runtime data inside the project data dir (public signatures stay tracked)
+/data/config.json
+/data/integrity.json
+/data/events.jsonl
+/data/viruswall.lock
+/data/ui.json
+/data/quarantine/
+/data/*.backup.json

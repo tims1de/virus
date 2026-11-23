@@ -149,6 +149,24 @@ class VirusWall:
                 result.append((process.to_dict(), findings))
         return result
 
+    def terminate_process(self, pid: int, *, force: bool = False) -> dict:
+        """Завершить процесс по запросу оператора и зафиксировать событие в журнале."""
+        if not self.config.modules["behavior"]:
+            raise RuntimeError("Модуль процессов отключён")
+        action = "kill" if force else "terminate"
+        try:
+            result = self.process_monitor.terminate(pid, force=force)
+        except (OSError, ValueError, RuntimeError, PermissionError) as exc:
+            self.journal.append(SecurityEvent("process_terminated", "response", str(pid), "",
+                                              "medium", action, "failed",
+                                              details={"pid": pid, "force": force, "error": str(exc)}))
+            raise
+        outcome = "completed" if result.get("terminated") else "timeout"
+        self.journal.append(SecurityEvent("process_terminated", "response",
+                                          result.get("exe") or result.get("name") or str(pid), "",
+                                          "medium", action, outcome, details=result))
+        return result
+
     def network_findings(self) -> list[tuple[dict, list[Finding]]]:
         if not self.config.modules["network"]:
             return []
@@ -224,11 +242,15 @@ class VirusWall:
         return path
 
     def delete_quarantine_item(self, item_id: str, *, confirm: bool = False,
-                               wipe_passes: int = 3) -> dict:
-        metadata = self.quarantine.delete(item_id, confirm=confirm, wipe_passes=wipe_passes)
+                               wipe_passes: int = 3, remove_original: bool = False) -> dict:
+        metadata = self.quarantine.delete(item_id, confirm=confirm, wipe_passes=wipe_passes,
+                                          remove_original=remove_original)
+        outcome = "original_deleted" if metadata.get("original_deleted") else "completed"
         self.journal.append(SecurityEvent("threat_deleted", "response", metadata["original_path"],
                                           metadata.get("threat_name", ""), "high", "delete",
-                                          "completed", details={"id": item_id, "wipe_passes": wipe_passes}))
+                                          outcome, details={"id": item_id, "wipe_passes": wipe_passes,
+                                                            "remove_original": remove_original,
+                                                            "original_deleted": metadata.get("original_deleted", False)}))
         return metadata
 
     def purge_quarantine(self, *, confirm: bool = False) -> list[str]:

@@ -77,6 +77,35 @@ def test_quarantine_delete_safe_wipe_and_journal(tmp_path):
         app.delete_quarantine_item(item["id"], confirm=False)
 
 
+def test_quarantine_delete_original_from_disk(tmp_path):
+    app = VirusWall(tmp_path / "data")
+    file = tmp_path / "copy.bin"
+    file.write_bytes(b"malware payload")
+    item = app.quarantine_file(file, "Manual", confirm=True)
+    blob = app.quarantine.root / (item["id"] + ".bin")
+    assert file.exists() and blob.exists()
+    metadata = app.delete_quarantine_item(item["id"], confirm=True, remove_original=True)
+    assert metadata["original_deleted"] is True
+    assert not file.exists() and not blob.exists()
+    assert not app.quarantine.root.joinpath(item["id"] + ".json").exists()
+    event = app.journal.read(event_type="threat_deleted")[0]
+    assert event["outcome"] == "original_deleted"
+    assert event["details"]["original_deleted"] is True
+
+
+def test_quarantine_delete_original_refuses_changed_file(tmp_path):
+    app = VirusWall(tmp_path / "data")
+    file = tmp_path / "copy.bin"
+    file.write_bytes(b"original payload")
+    item = app.quarantine_file(file, "Manual", confirm=True)
+    blob = app.quarantine.root / (item["id"] + ".bin")
+    file.write_bytes(b"changed by user")
+    with pytest.raises(ValueError, match="изменился"):
+        app.delete_quarantine_item(item["id"], confirm=True, remove_original=True)
+    assert file.read_bytes() == b"changed by user"
+    assert blob.exists()
+
+
 def test_restore_rescan_and_single_restore(tmp_path):
     app = VirusWall(tmp_path / "data")
     file = tmp_path / "original.bin"

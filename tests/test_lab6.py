@@ -164,3 +164,40 @@ def test_background_monitor_handles_os_denial(tmp_path):
     app.run_background(stop, interval=0.01)
     assert calls == ["process", "network"]
     assert app.status()["monitor_errors"]["behavior"] == "no access"
+
+
+def test_desktop_process_context_menu_and_terminate(tmp_path):
+    import os
+    import subprocess
+    import sys
+    code = '''
+import sys
+from PySide6.QtCore import QPoint
+from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
+from viruswall.core import VirusWall
+from viruswall.ui import VirusWallWindow
+qt = QApplication([])
+window = VirusWallWindow(VirusWall(sys.argv[1]))
+window.process_table.setRowCount(1)
+for column, text in enumerate(("424242", "testproc", "/tmp/testproc", "")):
+    window.process_table.setItem(0, column, QTableWidgetItem(text))
+captured = {}
+window._table_menu = lambda table, pos: (window._menu(), 0)
+window._run_menu = lambda table, pos, menu: captured.setdefault(
+    "actions", [action.text() for action in menu.actions()])
+window._process_context_menu(QPoint(1, 1))
+assert any("SIGTERM" in text for text in captured["actions"]), captured
+assert any("SIGKILL" in text for text in captured["actions"]), captured
+calls = []
+window.app.terminate_process = lambda pid, force=False: (
+    calls.append((pid, force)) or {"terminated": True})
+QMessageBox.question = staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+window._terminate_process(424242, "testproc", force=True)
+assert calls == [(424242, True)], calls
+window.close()
+'''
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    result = subprocess.run([sys.executable, "-c", code, str(tmp_path / "data")],
+                            env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr

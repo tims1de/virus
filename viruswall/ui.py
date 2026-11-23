@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from .core import VirusWall
-from .network import list_connections, list_interfaces
+from .network import capture_privilege_hint, list_interfaces, scan_connections
 from .report import evaluate, export_scan_results
 from .scanner import ScanCancelled
 from .signatures import sha256_file
@@ -366,14 +366,16 @@ class CaptureWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, app: VirusWall, interface: str, parent=None):
+    def __init__(self, app: VirusWall, interface: str, count: int = 20, timeout: float = 5.0, parent=None):
         super().__init__(parent)
         self.app = app
         self.interface = interface
+        self.count = count
+        self.timeout = timeout
 
     def run(self) -> None:
         try:
-            self.completed.emit(self.app.capture(self.interface, count=20, timeout=5.0))
+            self.completed.emit(self.app.capture(self.interface, count=self.count, timeout=self.timeout))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -674,7 +676,7 @@ class VirusWallWindow(QMainWindow):
             "Процессы",
             "Краткая инструкция: нажмите «Обновить», чтобы получить свежий снимок процессов и оценки "
             "поведенческого анализа (подозрительные родитель→потомок цепочки и признаки). "
-            "Правый клик по строке — скопировать PID, имя или путь запуска.")
+            "Правый клик по строке — копировать PID/имя/путь или завершить процесс (SIGTERM/SIGKILL).")
         row = QHBoxLayout()
         self.process_label = QLabel("Список процессов")
         self.process_label.setObjectName("subheading")
@@ -689,6 +691,7 @@ class VirusWallWindow(QMainWindow):
         layout.addLayout(row)
         self.process_table = make_table(["PID", "Имя", "Исполняемый файл", "Подозрительные признаки"])
         self.process_table.setToolTip("Снимок запущенных процессов с оценками поведения. "
+                                      "Правый клик по строке — завершение процесса. "
                                       + _TABLE_HINT)
         self._attach_context_menu(self.process_table, self._process_context_menu)
         layout.addWidget(self.process_table)
@@ -697,8 +700,9 @@ class VirusWallWindow(QMainWindow):
         layout = self._new_tab(
             "Сеть",
             "Краткая инструкция: верхняя таблица — текущие сетевые соединения (обновляется кнопкой "
-            "«Обновить»). Для захвата пакетов выберите интерфейс и нажмите «Захватить 20 пакетов» — "
-            "результат появится в нижней таблице. Правый клик — копирование адресов.")
+            "«Обновить»). Список соединений доступен и без root, но PID и полный охват могут требовать "
+            "повышенных прав. Для захвата пакетов выберите интерфейс, укажите нужное количество пакетов "
+            "и нажмите «Захватить» — результат появится в нижней таблице. Правый клик — копирование адресов.")
         row = QHBoxLayout()
         self.network_label = QLabel("Пассивное наблюдение")
         self.network_label.setObjectName("subheading")
@@ -715,9 +719,20 @@ class VirusWallWindow(QMainWindow):
         refresh.setStatusTip("Обновить сетевые данные")
         refresh.clicked.connect(self._refresh_network)
         row.addWidget(refresh)
+        count_label = QLabel("Пакетов:")
+        count_label.setToolTip("Сколько пакетов нужно захватить (от 1 до 1000).")
+        row.addWidget(count_label)
+        self.packet_count = QSpinBox()
+        self.packet_count.setRange(1, 1000)
+        self.packet_count.setValue(20)
+        self.packet_count.setToolTip("Количество пакетов для захвата, например 104. "
+                                     "Можно ввести вручную с клавиатуры.")
+        self.packet_count.setStatusTip("Количество пакетов для захвата")
+        self.packet_count.valueChanged.connect(self._update_capture_button)
+        row.addWidget(self.packet_count)
         self.capture_button = QPushButton("Захватить 20 пакетов")
-        self.capture_button.setToolTip("Перехватит 20 пакетов через выбранный интерфейс (Scapy; "
-                                       "на Linux может потребоваться права root). "
+        self.capture_button.setToolTip("Перехватит указанное количество пакетов через выбранный интерфейс (Scapy). "
+                                       "На Linux могут потребоваться права root или CAP_NET_RAW. "
                                        "Кнопка блокируется на время захвата.")
         self.capture_button.setStatusTip("Захватить пакеты выбранного интерфейса")
         self.capture_button.clicked.connect(self._start_capture)
@@ -777,11 +792,12 @@ class VirusWallWindow(QMainWindow):
             "Карантин",
             "Краткая инструкция: чтобы изолировать файл, укажите название угрозы (при желании включите "
             "удаление оригинала) и нажмите «Поместить файл…» — потребуется подтверждение. "
-            "Для возврата выделите запись и нажмите «Восстановить выбранный». "
-            "Правый клик по записи — восстановление и копирование пути.")
+            "Для возврата выделите запись и нажмите «Восстановить выбранный», а для полного удаления — "
+            "«Стереть с диска…». Правый клик по записи — восстановление, удаление и копирование пути.")
         layout.addWidget(muted_label(
             "Файл помещается только после подтверждения. По умолчанию оригинал остаётся на месте, "
-            "в карантин сохраняется шифрованная копия (AES-256-GCM)."))
+            "в карантин сохраняется шифрованная копия (AES-256-GCM). «Стереть с диска» удаляет "
+            "шифрованную копию и существующий оригинал с безопасной перезаписью."))
         row = QHBoxLayout()
         self.threat_name_edit = QLineEdit("Manual.Suspicious")
         self.threat_name_edit.setPlaceholderText("Название угрозы")
@@ -812,6 +828,13 @@ class VirusWallWindow(QMainWindow):
         restore_button.setStatusTip("Восстановить объект из карантина")
         restore_button.clicked.connect(self._restore_file)
         row.addWidget(restore_button)
+        self.delete_button = QPushButton("Стереть с диска…")
+        self.delete_button.setObjectName("danger")
+        self.delete_button.setToolTip("Безвозвратно удаляет объект карантина и, если оригинал ещё существует, "
+                                      "стирает его с диска с перезаписью содержимого.")
+        self.delete_button.setStatusTip("Удалить объект карантина и оригинал с диска")
+        self.delete_button.clicked.connect(self._delete_file)
+        row.addWidget(self.delete_button)
         refresh_button = QPushButton("Обновить список")
         refresh_button.setObjectName("ghost")
         refresh_button.setToolTip("Перечитает список объектов карантина.")
@@ -989,8 +1012,10 @@ class VirusWallWindow(QMainWindow):
         menu.addAction("Копировать путь", lambda: self._copy_cell(table, row, 0, "путь"))
         menu.addAction("Копировать SHA-256", lambda: self._copy_cell(table, row, 1, "хэш"))
         menu.addSeparator()
-        menu.addAction("Поместить путь в карантин…",
-                       lambda: self._quarantine_path(Path(path)))
+        menu.addAction("В карантин: только шифрованную копию",
+                       lambda: self._quarantine_path(Path(path), remove_original=False))
+        menu.addAction("В карантин: переместить файл (удалить оригинал)",
+                       lambda: self._quarantine_path(Path(path), remove_original=True))
         menu.addSeparator()
         menu.addAction("Экспорт отчёта JSON/CSV…", self._export_report)
         self._run_menu(table, pos, menu)
@@ -1000,9 +1025,15 @@ class VirusWallWindow(QMainWindow):
         menu, row = self._table_menu(table, pos)
         if row is None:
             return
+        target = table.item(row, 2).text()
         menu.addAction("Копировать объект", lambda: self._copy_cell(table, row, 2, "объект"))
         menu.addAction("Копировать название угрозы",
                        lambda: self._copy_cell(table, row, 3, "угроза"))
+        menu.addSeparator()
+        menu.addAction("В карантин: только шифрованную копию",
+                       lambda: self._quarantine_path(Path(target), remove_original=False))
+        menu.addAction("В карантин: переместить файл (удалить оригинал)",
+                       lambda: self._quarantine_path(Path(target), remove_original=True))
         menu.addSeparator()
         menu.addAction("Перейти в журнал событий", lambda: self.tabs.setCurrentIndex(5))
         self._run_menu(table, pos, menu)
@@ -1012,10 +1043,47 @@ class VirusWallWindow(QMainWindow):
         menu, row = self._table_menu(table, pos)
         if row is None:
             return
+        pid_text = table.item(row, 0).text()
+        name = table.item(row, 1).text() if table.item(row, 1) is not None else pid_text
         menu.addAction("Копировать PID", lambda: self._copy_cell(table, row, 0, "PID"))
         menu.addAction("Копировать имя процесса", lambda: self._copy_cell(table, row, 1, "имя"))
         menu.addAction("Копировать путь EXE", lambda: self._copy_cell(table, row, 2, "путь"))
+        menu.addSeparator()
+        try:
+            pid = int(pid_text)
+        except ValueError:
+            pid = None
+        if pid is not None:
+            menu.addAction("Завершить процесс (SIGTERM)…",
+                           lambda: self._terminate_process(pid, name, force=False))
+            menu.addAction("Завершить принудительно (SIGKILL)…",
+                           lambda: self._terminate_process(pid, name, force=True))
         self._run_menu(table, pos, menu)
+
+    def _terminate_process(self, pid: int, name: str, *, force: bool) -> None:
+        """Завершить процесс по подтверждению; чужие процессы требуют прав root."""
+        mode = "принудительно (SIGKILL)" if force else "мягко (SIGTERM)"
+        if QMessageBox.question(
+                self, "Завершение процесса",
+                f"Завершить процесс «{name}» (PID {pid}) {mode}?\n\n"
+                "Несохранённые данные процесса могут быть потеряны."
+                ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            result = self.app.terminate_process(pid, force=force)
+        except (OSError, ValueError, RuntimeError, PermissionError) as exc:
+            self._refresh_journal()
+            self._refresh_dashboard()
+            self._notify(f"Не удалось завершить процесс {pid}: {exc}", warning=True)
+            return
+        self._refresh_processes()
+        self._refresh_dashboard()
+        self._refresh_journal()
+        if result.get("terminated"):
+            self._notify(f"Процесс «{name}» (PID {pid}) завершён")
+        else:
+            self._notify(f"Сигнал отправлен, но процесс {pid} ещё работает — "
+                         "попробуйте принудительное завершение", warning=True)
 
     def _network_context_menu(self, pos) -> None:
         table = self.connection_table
@@ -1064,6 +1132,7 @@ class VirusWallWindow(QMainWindow):
             menu.addAction("Обновить список", self._refresh_quarantine)
         else:
             menu.addAction("Восстановить этот объект…", lambda: self._restore_row(row))
+            menu.addAction("Стереть объект и оригинал с диска…", lambda: self._delete_row(row))
             menu.addAction("Копировать исходный путь",
                            lambda: self._copy_cell(table, row, 1, "путь"))
             menu.addSeparator()
@@ -1271,24 +1340,54 @@ class VirusWallWindow(QMainWindow):
     def _refresh_network(self) -> None:
         try:
             interfaces = list_interfaces()
-            selected = self.interface_combo.currentText()
-            self.interface_combo.clear()
-            self.interface_combo.addItems(interfaces)
-            if selected in interfaces:
-                self.interface_combo.setCurrentText(selected)
-            if not self.app.config.modules["network"]:
-                self.network_label.setText("Сетевой модуль отключён (включите на вкладке «Настройки»)")
-                fill_table(self.connection_table, [])
-                return
-            connections = list_connections()
-            fill_table(self.connection_table,
-                       [(c.protocol, f"{c.local_ip}:{c.local_port}",
-                         f"{c.remote_ip}:{c.remote_port}" if c.remote_ip else "",
-                         c.state, c.pid, c.direction) for c in connections[:300]])
-            self.network_label.setText(f"Соединений: {len(connections)}; направление TCP приблизительное")
         except (OSError, RuntimeError) as exc:
+            interfaces = {}
+            self.network_label.setText(f"Сетевые интерфейсы недоступны: {exc}")
+        selected = self.interface_combo.currentText()
+        self.interface_combo.clear()
+        self.interface_combo.addItems(interfaces)
+        if selected in interfaces:
+            self.interface_combo.setCurrentText(selected)
+        hint = capture_privilege_hint()
+        count = self.packet_count.value()
+        self.capture_button.setToolTip(f"Перехватит {count} {self._packet_word(count)} через выбранный "
+                                       "интерфейс (Scapy). "
+                                       + (hint if hint else "Текущих прав достаточно для захвата."))
+        if not self.app.config.modules["network"]:
+            self.network_label.setText("Сетевой модуль отключён (включите на вкладке «Настройки»)")
+            fill_table(self.connection_table, [])
+            return
+        try:
+            scan = scan_connections()
+        except (OSError, RuntimeError, PermissionError) as exc:
             self.network_label.setText(f"Сетевые сведения недоступны: {exc}")
             fill_table(self.connection_table, [])
+            return
+        connections = scan.connections
+        fill_table(self.connection_table,
+                   [(c.protocol, f"{c.local_ip}:{c.local_port}",
+                     f"{c.remote_ip}:{c.remote_port}" if c.remote_ip else "",
+                     c.state, c.pid, c.direction) for c in connections[:300]])
+        if scan.degraded:
+            self.network_label.setText(f"Соединений: {len(connections)}; {scan.message}")
+        else:
+            self.network_label.setText(f"Соединений: {len(connections)}; направление TCP приблизительное")
+
+    @staticmethod
+    def _packet_word(count: int) -> str:
+        if count % 10 == 1 and count % 100 != 11:
+            return "пакет"
+        if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+            return "пакета"
+        return "пакетов"
+
+    def _update_capture_button(self, count: int | None = None) -> None:
+        count = self.packet_count.value() if count is None else count
+        self.capture_button.setText(f"Захватить {count} {self._packet_word(count)}")
+
+    def _capture_finished(self) -> None:
+        self.capture_button.setEnabled(True)
+        self.packet_count.setEnabled(True)
 
     def _start_capture(self) -> None:
         interface = self.interface_combo.currentText()
@@ -1298,12 +1397,16 @@ class VirusWallWindow(QMainWindow):
         if self._capture_worker and self._capture_worker.isRunning():
             self._notify("Захват пакетов уже выполняется — дождитесь завершения.")
             return
+        count = self.packet_count.value()
+        timeout = max(5.0, min(60.0, count / 10.0))
         self.capture_button.setEnabled(False)
-        self.statusBar().showMessage(f"Захват пакетов на {interface}: собирается 20 пакетов…")
-        self._capture_worker = CaptureWorker(self.app, interface, self)
+        self.packet_count.setEnabled(False)
+        self.statusBar().showMessage(f"Захват пакетов на {interface}: собирается {count} "
+                                     f"{self._packet_word(count)}…")
+        self._capture_worker = CaptureWorker(self.app, interface, count=count, timeout=timeout, parent=self)
         self._capture_worker.completed.connect(self._capture_completed)
         self._capture_worker.failed.connect(lambda error: self._notify(f"Захват недоступен: {error}", warning=True))
-        self._capture_worker.finished.connect(lambda: self.capture_button.setEnabled(True))
+        self._capture_worker.finished.connect(self._capture_finished)
         self._capture_worker.start()
 
     def _capture_completed(self, packets) -> None:
@@ -1342,13 +1445,18 @@ class VirusWallWindow(QMainWindow):
         if path:
             self._quarantine_path(Path(path))
 
-    def _quarantine_path(self, path: Path) -> None:
-        """Изолировать файл по подтверждению (используется кнопкой и контекстным меню)."""
+    def _quarantine_path(self, path: Path, remove_original: bool | None = None) -> None:
+        """Изолировать файл по подтверждению (кнопка, контекстные меню и перемещение)."""
         if not path.exists():
             self._notify(f"Путь не найден: {path}", warning=True)
             return
-        remove_original = self.remove_original_check.isChecked()
-        action = "изолировать и убрать исходный файл" if remove_original else "сохранить шифрованную копию (оригинал останется на месте)"
+        if remove_original is None:
+            remove_original = self.remove_original_check.isChecked()
+        if remove_original:
+            action = ("переместить файл в карантин: сохранить шифрованную копию и удалить оригинал "
+                      "после проверки целостности")
+        else:
+            action = "сохранить только шифрованную копию (оригинал останется на месте)"
         if QMessageBox.question(self, "Подтверждение",
                                 f"Что будет сделано: {action}.\n\nФайл: {path}\n\nПродолжить?"
                                 ) != QMessageBox.StandardButton.Yes:
@@ -1359,7 +1467,10 @@ class VirusWallWindow(QMainWindow):
             self._refresh_quarantine()
             self._refresh_dashboard()
             self._refresh_journal()
-            self._notify(f"Объект помещён в карантин: {item['id']}")
+            if remove_original:
+                self._notify(f"Файл перемещён в карантин: {item['id']}")
+            else:
+                self._notify(f"Шифрованная копия помещена в карантин: {item['id']}")
         except (OSError, ValueError, RuntimeError) as exc:
             self._notify(str(exc), warning=True)
 
@@ -1369,6 +1480,37 @@ class VirusWallWindow(QMainWindow):
             self._notify("Сначала выделите строку в таблице карантина.", warning=True)
             return
         self._restore_row(row)
+
+    def _delete_file(self) -> None:
+        row = self.quarantine_table.currentRow()
+        if row < 0:
+            self._notify("Сначала выделите строку в таблице карантина.", warning=True)
+            return
+        self._delete_row(row)
+
+    def _delete_row(self, row: int) -> None:
+        """Стереть объект карантина и существующий оригинал с диска по подтверждению."""
+        table = self.quarantine_table
+        item_id = table.item(row, 0).text()
+        original = Path(table.item(row, 1).text())
+        note = f"\n\nИсходный файл также будет стёрт с диска:\n{original}" if original.exists() else ""
+        if QMessageBox.question(
+                self, "Подтверждение",
+                f"Объект {item_id} будет удалён без возможности восстановления вместе с шифрованной копией."
+                f"{note}\n\nПродолжить?"
+                ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            metadata = self.app.delete_quarantine_item(item_id, confirm=True, remove_original=True)
+            self._refresh_quarantine()
+            self._refresh_dashboard()
+            self._refresh_journal()
+            if metadata.get("original_deleted"):
+                self._notify(f"Объект карантина и оригинал стёрты с диска: {item_id}")
+            else:
+                self._notify(f"Объект карантина стёрт: {item_id}")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._notify(str(exc), warning=True)
 
     def _restore_row(self, row: int) -> None:
         """Восстановить объект карантина по номеру строки (кнопка или контекстное меню)."""

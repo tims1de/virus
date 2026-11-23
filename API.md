@@ -6,7 +6,7 @@
 - `status() -> dict` — состояние модулей, базы, версии движка/базы, флаг отката из резервной копии.
 - `scan_file(path) -> ScanResult`, `scan_directory(path) -> list[ScanResult]` — анализ хешей (SHA-256/MD5), шаблонов и эвристики.
 - `watch_directory(path) -> DirectoryMonitor` — резервный мониторинг опросом; `realtime_monitor(path)` — мониторинг на событиях ОС (watchdog) с политиками из `config.realtime`; `arm()`/`disarm()` — управление автокарантином.
-- `new_process_findings()` и `network_findings()` — сравнение снимков процессов/соединений; `handle_file_event(event)` — конвейер файловых событий.
+- `new_process_findings()` и `network_findings()` — сравнение снимков процессов/соединений; `terminate_process(pid, force=False)` — мягкое (SIGTERM) или принудительное (SIGKILL) завершение с событием `process_terminated`; `handle_file_event(event)` — конвейер файловых событий.
 - `capture(interface, count=20, timeout=5.0)` — ограниченный пассивный захват; `EventJournal`-подписчики получают `record` (словарь с `event_id`, `prev_hash`, `chain_hash`); `app.network_analyzer.analyze_pcap(path, limit)` — разбор сохранённого захвата.
 - `quarantine_file(path, threat_name, confirm=True, remove_original=False)` — зашифрованная копия; `restore_file(item_id, confirm=True, target=None, rescan=True)` — восстановление с повторным сканированием; `delete_quarantine_item(item_id, confirm=True, wipe_passes=3)` — безопасное удаление с перезаписью; `purge_quarantine(confirm=True)` — удаление объектов старше срока хранения. Превышение лимитов порождает `QuarantineExceeded` и событие `quarantine_limit`.
 - `add_exclusion(path)` — исключение (путь или маска `*.pdf.exe`); `save_config()` — сохранение с_SCHEMA-валидацией и резервной копией `config.json.bak`.

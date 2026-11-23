@@ -160,27 +160,42 @@ class Quarantine:
             if temporary and os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def delete(self, item_id: str, *, confirm: bool = False, wipe_passes: int = 3) -> dict:
-        """Безопасное удаление объекта карантина: перезапись шифроблока случайными байтами."""
+    def _wipe(self, path: Path, wipe_passes: int) -> None:
+        """Перезаписать содержимое файла случайными байтами перед удалением."""
+        with path.open("rb+") as stream:
+            stream.seek(0, os.SEEK_END)
+            length = stream.tell()
+            for _ in range(max(1, wipe_passes)):
+                stream.seek(0)
+                remaining = length
+                while remaining > 0:
+                    chunk = secrets.token_bytes(min(1024 * 1024, remaining))
+                    stream.write(chunk)
+                    remaining -= len(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+    def delete(self, item_id: str, *, confirm: bool = False, wipe_passes: int = 3,
+               remove_original: bool = False) -> dict:
+        """Безопасно удалить объект карантина и, при запросе, исходный файл с диска."""
         if not confirm:
             raise PermissionError("Удаление требует подтверждения")
         metadata_path = self._metadata(item_id)
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        original = Path(metadata["original_path"]) if remove_original else None
+        if original is not None and original.is_symlink():
+            raise ValueError("Исходный путь является символической ссылкой; удаление отменено")
+        if original is not None and original.exists():
+            if not original.is_file() or sha256_file(original) != metadata["sha256"]:
+                raise ValueError("Исходный файл изменился после помещения в карантин; удаление отменено")
         blob = self.root / f"{item_id}.bin"
+        metadata["original_deleted"] = False
+        if original is not None and original.exists():
+            self._wipe(original, wipe_passes)
+            original.unlink()
+            metadata["original_deleted"] = True
         if blob.exists():
-            with blob.open("rb+") as stream:
-                stream.seek(0, os.SEEK_END)
-                length = stream.tell()
-                stream.seek(0)
-                for _ in range(max(1, wipe_passes)):
-                    stream.seek(0)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = secrets.token_bytes(min(1024 * 1024, remaining))
-                        stream.write(chunk)
-                        remaining -= len(chunk)
-                    stream.flush()
-                    os.fsync(stream.fileno())
+            self._wipe(blob, wipe_passes)
         try:
             blob.unlink()
         except OSError as exc:

@@ -7,6 +7,7 @@ import sys
 
 from .core import VirusWall
 from .network import list_connections, list_interfaces
+from .paths import DEFAULT_DATA_DIR
 from .report import evaluate, export_scan_results
 
 
@@ -16,7 +17,7 @@ def _print_row(item: dict) -> None:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="viruswall", description="Локальный анализ файлов, процессов и сети")
-    p.add_argument("--data-dir", default=str(Path.home() / ".viruswall"))
+    p.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
     commands = p.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
     scan = commands.add_parser("scan")
@@ -207,7 +208,8 @@ def _quarantine_command(app, args):
     if args.action == "delete":
         if not args.item:
             raise ValueError("Укажите ID объекта")
-        return {"deleted": app.delete_quarantine_item(args.item, confirm=args.yes)}
+        return {"deleted": app.delete_quarantine_item(args.item, confirm=args.yes,
+                                                       remove_original=args.remove_original)}
     if not args.yes:
         raise ValueError("Обслуживание карантина требует подтверждения (--yes)")
     return {"purged": app.purge_quarantine(confirm=True)}

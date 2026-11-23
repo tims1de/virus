@@ -25,6 +25,9 @@ ESET_TREE = "https://api.github.com/repos/eset/malware-ioc/git/trees/master?recu
 ESET_RAW = "https://raw.githubusercontent.com/eset/malware-ioc/master/"
 STALKERWARE_CSV = "https://raw.githubusercontent.com/AssoEchap/stalkerware-indicators/master/samples.csv"
 AMNESTY_RAW = "https://raw.githubusercontent.com/amnestytech/investigations/master/"
+NEO23X0_HASHES = "https://raw.githubusercontent.com/Neo23x0/signature-base/master/iocs/hash-iocs.txt"
+CISCO_TREE = "https://api.github.com/repos/Cisco-Talos/IOCs/git/trees/main?recursive=1"
+CISCO_RAW = "https://raw.githubusercontent.com/Cisco-Talos/IOCs/main/"
 AMNESTY_FILES = {
     "2020-06-15_india/sha256.txt": "2020-06-15_india",
     "2020-09-25_finfisher/sha256.csv": "2020-09-25_finfisher",
@@ -48,10 +51,12 @@ def fetch(url: str) -> bytes:
     raise RuntimeError("unreachable")
 
 
-def add(entries: dict[str, dict[str, str]], digest: str, name: str, category: str) -> None:
+def add(entries: dict[str, dict[str, str]], digest: str, name: str, category: str,
+        source: str) -> None:
     digest = digest.lower()
     if HASH_PATTERN.fullmatch(digest):
-        entries.setdefault(digest, {"name": name.strip(), "category": category.strip()})
+        entries.setdefault(digest, {"name": name.strip(), "category": category.strip(),
+                                    "source": source.strip()})
 
 
 def load_eset(entries: dict[str, dict[str, str]]) -> int:
@@ -73,7 +78,7 @@ def load_eset(entries: dict[str, dict[str, str]]) -> int:
             for digest in SHA256_TOKEN.findall(text):
                 found.setdefault(digest.lower(), family)
     for digest, family in found.items():
-        add(entries, digest, f"ESET.{family}", "malware")
+        add(entries, digest, f"ESET.{family}", "malware", "eset/malware-ioc")
     return len(found)
 
 
@@ -86,7 +91,7 @@ def load_stalkerware(entries: dict[str, dict[str, str]]) -> int:
         if HASH_PATTERN.fullmatch(digest):
             found.setdefault(digest, app)
     for digest, app in found.items():
-        add(entries, digest, f"Stalkerware.{app}", "stalkerware")
+        add(entries, digest, f"Stalkerware.{app}", "stalkerware", "AssoEchap/stalkerware-indicators")
     return len(found)
 
 
@@ -97,12 +102,54 @@ def load_amnesty(entries: dict[str, dict[str, str]]) -> int:
         for digest in SHA256_TOKEN.findall(text):
             found.setdefault(digest.lower(), campaign)
     for digest, campaign in found.items():
-        add(entries, digest, f"Amnesty.{campaign}", "apt")
+        add(entries, digest, f"Amnesty.{campaign}", "apt", "amnestytech/investigations")
+    return len(found)
+
+
+def load_neo23x0(entries: dict[str, dict[str, str]]) -> int:
+    """Дополнительные хэши из публичного набора Neo23x0 signature-base (DRL)."""
+    text = fetch(NEO23X0_HASHES).decode("utf-8", "replace")
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        digest, _, comment = line.partition(";")
+        digest = digest.strip().lower()
+        if HASH_PATTERN.fullmatch(digest):
+            found.setdefault(digest, comment.strip() or "HashIOC")
+    for digest, comment in found.items():
+        add(entries, digest, f"Neo23x0.{comment[:80]}", "malware", "Neo23x0/signature-base")
+    return len(found)
+
+
+def load_cisco_talos(entries: dict[str, dict[str, str]]) -> int:
+    """Хэши из публичного репозитория Cisco Talos IOCs (CC0 1.0)."""
+    tree = json.loads(fetch(CISCO_TREE).decode("utf-8"))
+    paths = [
+        item["path"]
+        for item in tree.get("tree", [])
+        if item.get("type") == "blob"
+        and item["path"].lower().endswith((".txt", ".json", ".csv", ".md"))
+    ]
+
+    def download(path: str) -> tuple[str, str]:
+        url = CISCO_RAW + urllib.parse.quote(path)
+        return path, fetch(url).decode("utf-8", "replace")
+
+    found: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for path, text in pool.map(download, paths):
+            family = Path(path).stem[:60] or "IOC"
+            for match in SHA256_TOKEN.finditer(text):
+                found.setdefault(match.group(0).lower(), family)
+    for digest, family in found.items():
+        add(entries, digest, f"CiscoTalos.{family}", "malware", "Cisco-Talos/IOCs")
     return len(found)
 
 
 def load_eicar(entries: dict[str, dict[str, str]]) -> int:
-    add(entries, EICAR_SHA256, "EICAR-Test-File", "test")
+    add(entries, EICAR_SHA256, "EICAR-Test-File", "test", "EICAR")
     return 1
 
 
@@ -113,6 +160,8 @@ def build(output: Path) -> dict:
         "eset": load_eset(entries),
         "stalkerware": load_stalkerware(entries),
         "amnesty": load_amnesty(entries),
+        "neo23x0": load_neo23x0(entries),
+        "cisco_talos": load_cisco_talos(entries),
     }
     revision = 1
     if output.exists():

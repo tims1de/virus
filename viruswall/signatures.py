@@ -124,13 +124,19 @@ class SignatureDatabase:
             raise ValueError("Некорректная сигнатура")
         name, category = item.get("name"), item.get("category")
         md5 = item.get("md5")
+        source = item.get("source")
         if not isinstance(name, str) or not name.strip() or not isinstance(category, str) or not category.strip():
             raise ValueError("Некорректное имя или категория сигнатуры")
         if md5 is not None and (not isinstance(md5, str) or not MD5_PATTERN.fullmatch(md5)):
             raise ValueError("Некорректный MD5 в сигнатуре")
+        if source is not None and (not isinstance(source, str) or not source.strip()
+                                   or len(source.strip()) > 160):
+            raise ValueError("Некорректный источник сигнатуры")
         entry = {"name": name, "category": category}
         if md5:
             entry["md5"] = md5.lower()
+        if source:
+            entry["source"] = source.strip()
         return entry
 
     def _checked_pattern(self, item: dict) -> dict[str, str]:
@@ -166,8 +172,10 @@ class SignatureDatabase:
     def list(self) -> dict[str, dict[str, str]]:
         return {digest: item.copy() for digest, item in self._entries.items()}
 
-    def add(self, digest: str, name: str, category: str = "test", md5: str | None = None) -> None:
-        entry = self._checked_hash(digest, {"name": name, "category": category, "md5": md5})
+    def add(self, digest: str, name: str, category: str = "test", md5: str | None = None,
+            source: str | None = None) -> None:
+        entry = self._checked_hash(digest, {"name": name, "category": category,
+                                            "md5": md5, "source": source})
         updated = self.list()
         updated[digest.lower()] = entry
         self._save(updated, self.list_patterns())
