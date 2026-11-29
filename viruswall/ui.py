@@ -851,6 +851,15 @@ class VirusWallWindow(QMainWindow):
             "«Сохранить настройки». Тема оформления меняется сразу и запоминается сама. "
             "Исключения, наблюдение за каталогом и тестовые сигнатуры настраиваются кнопками ниже; "
             "правый клик по спискам — быстрые действия.")
+        columns = QHBoxLayout()
+        columns.setSpacing(14)
+        left = QVBoxLayout()
+        left.setSpacing(10)
+        right = QVBoxLayout()
+        right.setSpacing(10)
+        columns.addLayout(left, 2)
+        columns.addLayout(right, 3)
+        layout.addLayout(columns, 1)
         theme_box = QGroupBox("Тема интерфейса")
         theme_layout = QHBoxLayout(theme_box)
         self.light_radio = QRadioButton("Светлая")
@@ -866,7 +875,7 @@ class VirusWallWindow(QMainWindow):
         self.dark_radio.toggled.connect(lambda checked: checked and self._set_theme("dark"))
         theme_layout.addWidget(self.dark_radio)
         theme_layout.addStretch()
-        layout.addWidget(theme_box)
+        left.addWidget(theme_box)
         module_box = QGroupBox("Модули защиты")
         module_layout = QVBoxLayout(module_box)
         self.module_checks = {}
@@ -877,7 +886,7 @@ class VirusWallWindow(QMainWindow):
                              "Изменение вступит в силу после нажатия «Сохранить настройки».")
             module_layout.addWidget(check)
             self.module_checks[name] = check
-        layout.addWidget(module_box)
+        left.addWidget(module_box)
         form = QFormLayout()
         self.sensitivity_spin = QSpinBox()
         self.sensitivity_spin.setRange(0, 100)
@@ -887,22 +896,22 @@ class VirusWallWindow(QMainWindow):
                                          "Применяется после «Сохранить настройки».")
         self.sensitivity_spin.setStatusTip("Чувствительность эвристики")
         form.addRow("Чувствительность эвристики", self.sensitivity_spin)
-        layout.addLayout(form)
+        left.addLayout(form)
         save_button = QPushButton("Сохранить настройки")
         save_button.setToolTip("Запишет состояние модулей и чувствительность в config.json "
                                "(предварительно создаст резервную копию).")
         save_button.setStatusTip("Сохранить настройки в config.json")
         save_button.clicked.connect(self._save_settings)
-        layout.addWidget(save_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        left.addWidget(save_button, alignment=Qt.AlignmentFlag.AlignLeft)
         subheading = QLabel("Исключения сканирования")
         subheading.setObjectName("subheading")
-        layout.addWidget(subheading)
+        left.addWidget(subheading)
         self.exclusion_list = QListWidget()
         self.exclusion_list.addItems(self.app.config.exclusions)
         self.exclusion_list.setToolTip("Пути и маски, которые сканер пропускает. "
                                        "Правый клик — добавить или убрать исключение.")
         self._attach_context_menu(self.exclusion_list, self._exclusion_context_menu)
-        layout.addWidget(self.exclusion_list)
+        left.addWidget(self.exclusion_list)
         row = QHBoxLayout()
         add_button = QPushButton("Добавить путь…")
         add_button.setToolTip("Откроет выбор папки; она будет добавлена в исключения "
@@ -918,13 +927,13 @@ class VirusWallWindow(QMainWindow):
         remove_button.clicked.connect(self._remove_exclusion)
         row.addWidget(remove_button)
         row.addStretch()
-        layout.addLayout(row)
+        left.addLayout(row)
         subheading = QLabel("Контроль файловой системы (защита в реальном времени)")
         subheading.setObjectName("subheading")
-        layout.addWidget(subheading)
+        left.addWidget(subheading)
         self.watch_label = QLabel("Остановлен")
         self.watch_label.setObjectName("muted")
-        layout.addWidget(self.watch_label)
+        left.addWidget(self.watch_label)
         row = QHBoxLayout()
         start_watch = QPushButton("Следить за каталогом…")
         start_watch.setToolTip("Откроет выбор папки и включит защиту в реальном времени: "
@@ -939,15 +948,23 @@ class VirusWallWindow(QMainWindow):
         stop_watch.clicked.connect(self._stop_watch)
         row.addWidget(stop_watch)
         row.addStretch()
-        layout.addLayout(row)
+        left.addLayout(row)
+        left.addStretch()
         subheading = QLabel("Локальная база сигнатур")
         subheading.setObjectName("subheading")
-        layout.addWidget(subheading)
+        right.addWidget(subheading)
+        self.signature_count_label = muted_label("Всего сигнатур: 0")
+        right.addWidget(self.signature_count_label)
         self.signature_table = make_table(["SHA-256", "Имя", "Категория"])
+        self.signature_table.setMinimumHeight(320)
         self.signature_table.setToolTip("Локальная база сигнатур (хэши известных угроз). "
                                         "Правый клик — скопировать хэш или удалить сигнатуру.")
         self._attach_context_menu(self.signature_table, self._signature_context_menu)
-        layout.addWidget(self.signature_table)
+        self.signature_table._widths_initialized = True
+        self.signature_table.setColumnWidth(0, 320)
+        self.signature_table.setColumnWidth(2, 120)
+        self.signature_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        right.addWidget(self.signature_table, 1)
         row = QHBoxLayout()
         add_signature = QPushButton("Добавить сигнатуру файла…")
         add_signature.setToolTip("Выберет файл, спросит название угрозы и добавит его SHA-256 "
@@ -962,7 +979,7 @@ class VirusWallWindow(QMainWindow):
         remove_signature.clicked.connect(self._remove_signature)
         row.addWidget(remove_signature)
         row.addStretch()
-        layout.addLayout(row)
+        right.addLayout(row)
 
     # ------------------------------------------------------------------
     # Контекстные меню (правая кнопка мыши)
@@ -1596,9 +1613,12 @@ class VirusWallWindow(QMainWindow):
         self.watch_label.setText("Остановлен")
 
     def _refresh_signatures(self) -> None:
+        signatures = self.app.signatures.list()
         fill_table(self.signature_table,
                    [(digest, item["name"], item["category"])
-                    for digest, item in self.app.signatures.list().items()])
+                    for digest, item in signatures.items()])
+        self.signature_count_label.setText(
+            f"Всего сигнатур: {len(signatures):,}".replace(",", " "))
 
     def _add_signature(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Файл для тестовой сигнатуры")
