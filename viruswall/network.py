@@ -10,6 +10,7 @@ import socket
 import time
 
 from .models import Finding, now_utc
+from .network_indicators import NetworkIndicators
 
 
 @dataclass(frozen=True)
@@ -304,8 +305,10 @@ class NetworkRules:
 class NetworkAnalyzer:
     """Оценивает события в скользящем временном окне без блокировки трафика."""
 
-    def __init__(self, rules: NetworkRules | None = None, clock=None):
+    def __init__(self, rules: NetworkRules | None = None, clock=None, *,
+                 indicators: NetworkIndicators | None = None):
         self.rules = rules or NetworkRules()
+        self.indicators = indicators or NetworkIndicators()
         self.clock = clock or time.monotonic
         self._connections: deque[tuple[float, str, int]] = deque()
         self._dns: deque[float] = deque()
@@ -334,7 +337,7 @@ class NetworkAnalyzer:
         self._prune(now)
         self._connections.append((now, connection.remote_ip, connection.remote_port or 0))
         found = []
-        if connection.remote_ip in self.rules.suspicious_ips:
+        if self._is_suspicious_ip(connection.remote_ip):
             found.append(Finding("network", "Network.SuspiciousIP", "high", "Адрес в локальном списке", "suspicious_ip"))
         if len(self._connections) >= self.rules.max_connections:
             found.append(Finding("network", "Network.ConnectionBurst", "medium", "Много соединений за короткое время", "connection_burst"))
@@ -358,17 +361,24 @@ class NetworkAnalyzer:
         flow["bytes"] += packet.length
         flow["last_seen"] = packet.observed_at
         flow["last_time"] = now
+        found = [Finding("network", "Network.SuspiciousIP", "high", f"Адрес в локальном списке: {ip}",
+                         "suspicious_ip")
+                 for ip in dict.fromkeys((packet.source_ip, packet.destination_ip)) if self._is_suspicious_ip(ip)]
         if not packet.dns_query:
-            return []
+            return found
         self._dns.append(now)
-        found = []
-        domain = packet.dns_query.lower()
-        if any(domain == suffix.lower().lstrip(".") or domain.endswith("." + suffix.lower().lstrip("."))
-               for suffix in self.rules.suspicious_dns_suffixes):
+        domain = packet.dns_query.lower().rstrip(".")
+        if self.indicators.contains_domain(domain) or any(
+            domain == suffix or domain.endswith("." + suffix)
+            for suffix in (entry.lower().strip(".") for entry in self.rules.suspicious_dns_suffixes)
+        ):
             found.append(Finding("network", "Network.SuspiciousDNS", "high", "Домен в локальном списке", "suspicious_dns"))
         if len(self._dns) >= self.rules.max_dns_queries:
             found.append(Finding("network", "Network.DNSBurst", "medium", "Много DNS-запросов", "dns_burst"))
         return found
+
+    def _is_suspicious_ip(self, address: str) -> bool:
+        return address in self.rules.suspicious_ips or self.indicators.contains_ip(address)
 
     def analyze_pcap(self, path: str | Path, limit: int = 10000) -> dict:
         """Разобрать сохранённый файл захвата (pcap/pcapng) тем же конвейером правил."""

@@ -11,10 +11,11 @@ import signal
 import sys
 import threading
 
+import psutil
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow,
     QMessageBox, QMenu, QProgressBar, QPushButton, QRadioButton, QSpinBox,
     QSystemTrayIcon, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
@@ -22,8 +23,9 @@ from PySide6.QtWidgets import (
 
 from .core import VirusWall
 from .network import capture_privilege_hint, list_interfaces, scan_connections
-from .report import evaluate, export_scan_results
+from .report import benchmark_directory, evaluate, export_scan_results
 from .scanner import ScanCancelled
+from .selfprotect import doctor
 from .signatures import sha256_file
 
 
@@ -380,6 +382,33 @@ class CaptureWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class DiagnosticsWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+    stopped = Signal()
+
+    def __init__(self, app: VirusWall, path: Path | None, parent=None):
+        super().__init__(parent)
+        self.app = app
+        self.path = path
+
+    def _checkpoint(self) -> None:
+        if self.isInterruptionRequested():
+            raise ScanCancelled()
+
+    def run(self) -> None:
+        try:
+            if self.path is None:
+                result = doctor(self.app)
+            else:
+                result = benchmark_directory(self.app, self.path, checkpoint=self._checkpoint)
+            self.completed.emit(result)
+        except ScanCancelled:
+            self.stopped.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class VirusWallWindow(QMainWindow):
     """Главное окно с вкладками анализа, журнала, карантина и настроек."""
 
@@ -389,6 +418,7 @@ class VirusWallWindow(QMainWindow):
         self.results = []
         self._scan_worker = None
         self._capture_worker = None
+        self._diagnostics_worker = None
         self._watch_stop = None
         self._watch_thread = None
         self._watch_path = ""
@@ -422,6 +452,12 @@ class VirusWallWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._periodic_refresh)
         self.timer.start(5000)
+        self._resource_process = psutil.Process()
+        self._logical_cpus = psutil.cpu_count() or 1
+        self._refresh_resources()
+        self.resource_timer = QTimer(self)
+        self.resource_timer.timeout.connect(self._refresh_resources)
+        self.resource_timer.start(1000)
         self.statusBar().showMessage("Готово. Сканирование и мониторинг работают локально. "
                                      "Наведите курсор на кнопку — подсказка объяснит действие.")
 
@@ -851,6 +887,29 @@ class VirusWallWindow(QMainWindow):
             "«Сохранить настройки». Тема оформления меняется сразу и запоминается сама. "
             "Исключения, наблюдение за каталогом и тестовые сигнатуры настраиваются кнопками ниже; "
             "правый клик по спискам — быстрые действия.")
+        diagnostics_box = QGroupBox("Диагностика и производительность")
+        diagnostics_layout = QVBoxLayout(diagnostics_box)
+        diagnostics_actions = QHBoxLayout()
+        self.doctor_button = QPushButton("Запустить самодиагностику")
+        self.doctor_button.setToolTip("Проверяет состояние компонентов VirusWall (команда doctor).")
+        self.doctor_button.clicked.connect(self._run_doctor)
+        diagnostics_actions.addWidget(self.doctor_button)
+        self.benchmark_button = QPushButton("Проверить скорость сканирования…")
+        self.benchmark_button.setToolTip("Замеряет полный проход сканера с текущими настройками и исключениями.")
+        self.benchmark_button.clicked.connect(self._choose_benchmark_directory)
+        diagnostics_actions.addWidget(self.benchmark_button)
+        diagnostics_actions.addStretch()
+        diagnostics_layout.addLayout(diagnostics_actions)
+        self.diagnostics_status = QLabel()
+        self.diagnostics_status.setWordWrap(True)
+        self.diagnostics_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.diagnostics_status.hide()
+        diagnostics_layout.addWidget(self.diagnostics_status)
+        self.resources_label = QLabel()
+        self.resources_label.setToolTip("CPU — доля общей мощности логических процессоров, занятая VirusWall. "
+                                        "RAM — резидентная память процесса. Обновляется раз в секунду.")
+        diagnostics_layout.addWidget(self.resources_label)
+        layout.addWidget(diagnostics_box)
         columns = QHBoxLayout()
         columns.setSpacing(14)
         left = QVBoxLayout()
@@ -1192,7 +1251,8 @@ class VirusWallWindow(QMainWindow):
         status = self.app.status()
         enabled = sum(status["modules"].values())
         self.status_label.setText(f"Модули: {enabled}/{len(status['modules'])} включено  •  "
-                                  f"Сигнатуры: {status['signature_count']}  •  "
+                                  f"Хэши: {status['signature_count']}  •  "
+                                  f"Байтовые шаблоны: {status['pattern_count']}  •  "
                                   f"Карантин: {status['quarantine_count']}")
         errors = status["monitor_errors"]
         self.errors_label.setText("Ограничения ОС: " + "; ".join(f"{key}: {value}" for key, value in errors.items()) if errors else "")
@@ -1224,6 +1284,9 @@ class VirusWallWindow(QMainWindow):
         self._start_scan(Path(text).expanduser())
 
     def _start_scan(self, path: Path) -> None:
+        if self._diagnostics_worker is not None:
+            self._notify("Дождитесь завершения проверки в настройках.")
+            return
         if self._scan_worker and self._scan_worker.isRunning():
             self._notify("Сканирование уже выполняется — дождитесь завершения.")
             return
@@ -1652,6 +1715,134 @@ class VirusWallWindow(QMainWindow):
         self._refresh_dashboard()
         self._notify("Сигнатура удалена")
 
+    def _refresh_resources(self) -> None:
+        try:
+            cpu = self._resource_process.cpu_percent() / self._logical_cpus
+            ram = self._resource_process.memory_info().rss / (1024 ** 2)
+        except (psutil.Error, OSError):
+            self.resources_label.setText("Потребление CPU и RAM недоступно")
+        else:
+            self.resources_label.setText(f"VirusWall   CPU {cpu:.1f} %   •   RAM {ram:.1f} МиБ")
+
+    def _run_doctor(self) -> None:
+        self._start_diagnostics()
+
+    def _choose_benchmark_directory(self) -> None:
+        worker = self._diagnostics_worker
+        if worker is not None:
+            if worker.path is not None:
+                worker.requestInterruption()
+                self.benchmark_button.setEnabled(False)
+                self.diagnostics_status.setText("Остановка после текущего файла…")
+            return
+        directory = QFileDialog.getExistingDirectory(self, "Выберите папку для замера скорости")
+        if directory:
+            self._start_diagnostics(Path(directory))
+
+    def _start_diagnostics(self, path: Path | None = None) -> None:
+        if self._diagnostics_worker is not None:
+            return
+        self.diagnostics_status.show()
+        if self._scan_worker and self._scan_worker.isRunning():
+            self.diagnostics_status.setText("Дождитесь завершения обычного сканирования.")
+            return
+        self.doctor_button.setEnabled(False)
+        self.benchmark_button.setEnabled(path is not None)
+        if path is None:
+            self.diagnostics_status.setText("Выполняется самодиагностика…")
+        else:
+            self.benchmark_button.setText("Остановить замер")
+            self.diagnostics_status.setText(f"Проверяется папка {path}")
+        worker = DiagnosticsWorker(self.app, path, self)
+        self._diagnostics_worker = worker
+        worker.completed.connect(self._show_doctor_result if path is None else self._show_benchmark_result)
+        worker.failed.connect(self._diagnostics_failed)
+        worker.stopped.connect(self._diagnostics_stopped)
+        worker.finished.connect(self._diagnostics_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _diagnostics_failed(self, error: str) -> None:
+        self.diagnostics_status.setText(f"Проверка не выполнена. {error}")
+
+    def _diagnostics_stopped(self) -> None:
+        self.diagnostics_status.setText("Замер остановлен")
+
+    def _diagnostics_finished(self) -> None:
+        self._diagnostics_worker = None
+        self.doctor_button.setEnabled(True)
+        self.benchmark_button.setEnabled(True)
+        self.benchmark_button.setText("Проверить скорость сканирования…")
+
+    def _show_doctor_result(self, report: dict) -> None:
+        names = {
+            "dependencies": "Зависимости",
+            "realtime_native_backend": "Наблюдение за файлами",
+            "password_dir_permissions": "Доступ к каталогу данных",
+            "quarantine_key": "Ключ шифрования карантина",
+            "journal_integrity": "Целостность текущего журнала",
+            "database_loadable": "Читаемость базы сигнатур",
+            "database_recovered": "Состояние резервного восстановления",
+            "disk_space": "Свободное место на диске",
+        }
+        rows = []
+        for check in report["checks"]:
+            detail = check["detail"]
+            if check["name"] == "journal_integrity":
+                journal = json.loads(detail)
+                detail = journal.get("error", f"Записей в журнале — {journal['records']}")
+                if journal["first_bad_index"] is not None:
+                    detail += f", первая проблемная запись — № {journal['first_bad_index'] + 1}"
+            rows.append((names.get(check["name"], check["name"]),
+                         "Успешно" if check["result"] == "ok" else "Ошибка", detail or "—"))
+        passed = sum(check["result"] == "ok" for check in report["checks"])
+        status = f"Самодиагностика: успешно {passed} из {len(rows)} проверок"
+        self.diagnostics_status.setText(status)
+        self._show_diagnostics_dialog("Самодиагностика VirusWall", status,
+                                      ["Проверка", "Результат", "Подробности"], rows)
+
+    def _show_benchmark_result(self, report: dict) -> None:
+        counts = report["counts"]
+        speed = report["mib_per_second"]
+        files_per_second = report["files_per_second"]
+        size = report["size_bytes"]
+        volume = f"{size:,} байт ({size / (1024 ** 2):.2f} МиБ)".replace(",", " ")
+        rows = [
+            ("Полное время", f"{report['elapsed']:.3f} с"),
+            ("Объём проверенных файлов", volume),
+            ("Скорость по объёму", f"{speed:.2f} МиБ/с" if speed is not None else "—"),
+            ("Скорость по числу файлов", f"{files_per_second:.2f} файлов/с" if files_per_second is not None else "—"),
+            ("Проверено файлов", report["scanned"]),
+            ("Чистые", counts["clean"]),
+            ("Подозрительные", counts["suspicious"]),
+            ("Угрозы", counts["threat"]),
+            ("Ошибки", counts["error"]),
+            ("Пропущено файлов", counts["excluded"] + counts["skipped_symlink"]),
+        ]
+        self.diagnostics_status.setText(
+            f"Замер завершён: {speed:.2f} МиБ/с" if speed is not None else "Нет проверенных файлов для замера"
+        )
+        self._show_diagnostics_dialog("Скорость сканирования", report["path"], ["Показатель", "Значение"], rows)
+
+    def _show_diagnostics_dialog(self, title: str, summary: str, headers: list[str], rows: list) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.resize(720, 420)
+        layout = QVBoxLayout(dialog)
+        label = QLabel(summary)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        table = make_table(headers)
+        fill_table(table, rows)
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table)
+        close_button = QPushButton("Закрыть")
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button, alignment=Qt.AlignmentFlag.AlignRight)
+        dialog.open()
+
     def _periodic_refresh(self) -> None:
         self._drain_notifications()
         index = self.tabs.currentIndex()
@@ -1668,11 +1859,12 @@ class VirusWallWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if (self._scan_worker and self._scan_worker.isRunning()) or (
-                self._capture_worker and self._capture_worker.isRunning()):
-            self._notify("Дождитесь завершения сканирования или захвата пакетов.", warning=True)
+                self._capture_worker and self._capture_worker.isRunning()) or self._diagnostics_worker is not None:
+            self._notify("Дождитесь завершения сканирования, захвата пакетов или проверки в настройках.", warning=True)
             event.ignore()
             return
         self.timer.stop()
+        self.resource_timer.stop()
         self._stop_watch()
         self._background_stop.set()
         self._background_thread.join(timeout=3)

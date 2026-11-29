@@ -43,14 +43,8 @@ def sha256_file(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
 
 def hashes_file(path: str | Path, chunk_size: int = 1024 * 1024) -> tuple[str, str | None]:
     """Потоково вернуть (SHA-256, MD5) за один проход чтения файла."""
-    sha = hashlib.sha256()
-    md5 = hashlib.md5()
     with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(chunk_size), b""):
-            memory = memoryview(chunk)
-            sha.update(memory)
-            md5.update(memory)
-    return sha.hexdigest(), md5.hexdigest()
+        return hash_stream(stream, chunk_size)
 
 
 def hash_stream(stream, chunk_size: int = 1024 * 1024) -> tuple[str, str | None]:
@@ -68,9 +62,10 @@ class SignatureDatabase:
     """JSON-хранилище хэш-сигнатур и байтовых шаблонов с атомарным сохранением,
     резервной копией перед изменением и откатом при повреждении основной базы."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, seed: Path | None = None):
         self.path = Path(path).expanduser().absolute()
         self.backup_path = self.path.with_suffix(self.path.suffix + ".backup.json")
+        self.seed = seed
         self._entries: dict[str, dict[str, str]] = {}
         self._patterns: list[dict[str, str]] = []
         self.updated_at = ""
@@ -87,6 +82,10 @@ class SignatureDatabase:
         """Проверка целостности; при повреждении основной базы — откат из резервной копии."""
         self.recovered_from_backup = False
         if not self.path.exists():
+            if self.seed is not None and self.seed.is_file():
+                self._load(self.seed)
+                self._save(self._entries, self._patterns)
+                return
             self.updated_at = ""
             self.revision = 1
             self._save(_eicar_state(), [])
@@ -104,22 +103,29 @@ class SignatureDatabase:
             self.recovered_from_backup = True
 
     def _load(self, path: Path) -> None:
+        self._entries, self._patterns, self.updated_at, self.revision = self._read_state(path)
+
+    def validate_file(self) -> None:
+        """Проверить файл базы без перезагрузки или отката."""
+        self._read_state(self.path)
+
+    @classmethod
+    def _read_state(cls, path: Path) -> tuple[dict, list, str, int]:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("signatures"), dict):
             raise ValueError("Некорректный формат базы сигнатур")
         if data.get("version") not in (1, 2):
             raise ValueError("Неподдерживаемая версия базы сигнатур")
-        self._entries = {}
-        for digest, item in data["signatures"].items():
-            self._entries[digest.lower()] = self._checked_hash(digest, item)
+        entries = {digest.lower(): cls._checked_hash(digest, item)
+                   for digest, item in data["signatures"].items()}
         patterns = data.get("patterns", [])
         if not isinstance(patterns, list):
             raise ValueError("Некорректный список шаблонов")
-        self._patterns = [self._checked_pattern(item) for item in patterns]
-        self.updated_at = str(data.get("updated_at", ""))
-        self.revision = int(data.get("revision", 1))
+        return (entries, [cls._checked_pattern(item) for item in patterns],
+                str(data.get("updated_at", "")), int(data.get("revision", 1)))
 
-    def _checked_hash(self, digest: str, item: dict) -> dict[str, str]:
+    @staticmethod
+    def _checked_hash(digest: str, item: dict) -> dict[str, str]:
         if not HASH_PATTERN.fullmatch(digest) or not isinstance(item, dict):
             raise ValueError("Некорректная сигнатура")
         name, category = item.get("name"), item.get("category")
@@ -139,7 +145,8 @@ class SignatureDatabase:
             entry["source"] = source.strip()
         return entry
 
-    def _checked_pattern(self, item: dict) -> dict[str, str]:
+    @staticmethod
+    def _checked_pattern(item: dict) -> dict[str, str]:
         if not isinstance(item, dict):
             raise ValueError("Некорректный шаблон")
         name, category, pattern = item.get("name"), item.get("category"), item.get("pattern")
@@ -150,7 +157,12 @@ class SignatureDatabase:
         raw = bytes.fromhex(pattern)
         if len(raw) < 4 or len(raw) > PATTERN_MAX_BYTES:
             raise ValueError("Размер шаблона должен быть от 4 до 128 байт")
-        return {"name": name.strip(), "category": category.strip(), "pattern": pattern.lower()}
+        entry = {"name": name.strip(), "category": category.strip(), "pattern": pattern.lower()}
+        if "mode" in item:
+            if item["mode"] != "exact":
+                raise ValueError("Неподдерживаемый режим байтового шаблона")
+            entry["mode"] = "exact"
+        return entry
 
     def lookup(self, digest: str) -> dict[str, str] | None:
         return self._entries.get(digest.lower())
@@ -167,7 +179,13 @@ class SignatureDatabase:
     def match_sample(self, sample: bytes) -> list[dict[str, str]]:
         """Шаблоны, чьи байты встречаются в проверяемой выборке файла."""
         lowered = sample.lower()
-        return [item for item in self._patterns if bytes.fromhex(item["pattern"]) in lowered]
+        matches = []
+        for item in self._patterns:
+            pattern = bytes.fromhex(item["pattern"])
+            matched = pattern in sample if item.get("mode") == "exact" else pattern.lower() in lowered
+            if matched:
+                matches.append(item)
+        return matches
 
     def list(self) -> dict[str, dict[str, str]]:
         return {digest: item.copy() for digest, item in self._entries.items()}

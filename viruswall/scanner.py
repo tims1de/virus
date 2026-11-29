@@ -6,7 +6,7 @@ from time import monotonic
 from collections.abc import Callable, Iterator
 
 from .models import Finding, ScanResult, now_utc
-from .signatures import SignatureDatabase, hashes_file
+from .signatures import SignatureDatabase, hash_stream
 from .config import matches_exclusion
 
 PATTERN_SAMPLE_LIMIT = 2048 * 1024
@@ -41,7 +41,9 @@ class FileScanner:
         try:
             if not target.is_file():
                 raise ValueError("Путь не является обычным файлом")
-            digest, md5 = hashes_file(target)
+            with target.open("rb") as stream:
+                digest, md5 = hash_stream(stream)
+                size_bytes = stream.tell()
             signature = None
             matched_by = None
             if self.signatures:
@@ -56,7 +58,7 @@ class FileScanner:
                                         f"Совпадение {matched_by}", digest))
             if self.signatures and not signature:
                 with open(target, "rb") as stream:
-                    sample = stream.read(min(PATTERN_SAMPLE_LIMIT, os.path.getsize(target) or 1))
+                    sample = stream.read(min(PATTERN_SAMPLE_LIMIT, size_bytes or 1))
                 for item in self.signatures.match_sample(sample):
                     findings.append(Finding("signature", item["name"], "high",
                                             "Совпадение байтового шаблона", digest))
@@ -68,7 +70,8 @@ class FileScanner:
             category = signature["category"] if signature else "heuristic" if findings else None
             return ScanResult(str(target), target.name, digest,
                               "threat" if signature else "suspicious" if findings else "clean",
-                              stamp, monotonic() - started, threat_name, category, findings)
+                              stamp, monotonic() - started, threat_name, category, findings,
+                              size_bytes=size_bytes)
         except (OSError, ValueError) as exc:
             return ScanResult(str(target), target.name, None, "error", stamp,
                               monotonic() - started, error=str(exc))
@@ -88,7 +91,6 @@ class FileScanner:
                 if checkpoint is not None:
                     checkpoint()
                 yield self.scan_file(base_path / name)
-            while errors:
-                error = errors.pop(0)
-                path = Path(error.filename or base)
-                yield ScanResult(str(path), path.name, None, "error", now_utc(), 0.0, error=str(error))
+        for error in errors:
+            path = Path(error.filename or root)
+            yield ScanResult(str(path), path.name, None, "error", now_utc(), 0.0, error=str(error))

@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from viruswall.signatures import EICAR_SHA256, HASH_PATTERN, SignatureDatabase
+from viruswall.paths import BUNDLED_SIGNATURES
 
 ESET_TREE = "https://api.github.com/repos/eset/malware-ioc/git/trees/master?recursive=1"
 ESET_RAW = "https://raw.githubusercontent.com/eset/malware-ioc/master/"
@@ -175,7 +176,7 @@ def build(output: Path) -> dict:
         "updated_at": updated_at,
         "revision": revision,
         "signatures": dict(sorted(entries.items())),
-        "patterns": [],
+        "patterns": SignatureDatabase(BUNDLED_SIGNATURES).list_patterns() if BUNDLED_SIGNATURES.is_file() else [],
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

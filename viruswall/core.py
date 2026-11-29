@@ -11,6 +11,8 @@ from .filesystem import DirectoryMonitor, FileEvent
 from .heuristic import HeuristicAnalyzer
 from .models import Finding, ScanResult, SecurityEvent, now_utc
 from .network import NetworkAnalyzer, NetworkRules, capture_packets, list_connections
+from .network_indicators import NetworkIndicators
+from .paths import BUNDLED_NETWORK_INDICATORS, BUNDLED_SIGNATURES
 from .quarantine import Quarantine, QuarantineExceeded
 from .scanner import FileScanner
 from .selfprotect import InstanceLock, IntegrityGuard
@@ -36,7 +38,7 @@ class VirusWall:
         self.config = Config.load(self.config_path)
         if not self.config_path.exists():
             self.config.save(self.config_path)
-        self.signatures = SignatureDatabase(self.data_dir / "signatures.json")
+        self.signatures = SignatureDatabase(self.data_dir / "signatures.json", seed=BUNDLED_SIGNATURES)
         self.journal = EventJournal(self.data_dir / "events.jsonl", self.config.logging)
         self.quarantine = Quarantine(self.data_dir / "quarantine", self.config.quarantine)
         self.integrity = IntegrityGuard(self.data_dir)
@@ -44,7 +46,10 @@ class VirusWall:
         self.integrity.register(self.data_dir / "signatures.json",
                                 overwrite=not self.signatures.recovered_from_backup)
         self.process_monitor = ProcessMonitor(templates=self.config.behavior_templates or None)
-        self.network_analyzer = NetworkAnalyzer(NetworkRules(**self.config.network_rules))
+        self.network_analyzer = NetworkAnalyzer(
+            NetworkRules(**self.config.network_rules),
+            indicators=NetworkIndicators.load(BUNDLED_NETWORK_INDICATORS),
+        )
         self._seen_connections: set[tuple] | None = None
         self._process_lock = Lock()
         self._network_lock = Lock()

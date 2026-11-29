@@ -33,6 +33,7 @@ class ScanResult:
     classification: str | None = None
     findings: list[Finding] = field(default_factory=list)
     error: str | None = None
+    size_bytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

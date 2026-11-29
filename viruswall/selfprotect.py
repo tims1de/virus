@@ -11,6 +11,7 @@ except ImportError:
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from .models import SecurityEvent, now_utc
 from .signatures import atomic_json
@@ -158,15 +159,32 @@ def doctor(core) -> dict:
         native_rt = True
     except ImportError:
         native_rt = False
-    check("dependencies", set(modules) >= {"psutil", "cryptography"},
+    check("dependencies", set(modules) >= {"psutil", "scapy", "cryptography"},
           f"установлены: {', '.join(modules) or 'нет'}")
     check("realtime_native_backend", native_rt, "watchdog" if native_rt else "резервный опрос каталога")
-    check("password_dir_permissions", not core.integrity.permissions_report(core.data_dir),
-          "; ".join(core.integrity.permissions_report(core.data_dir)))
+    try:
+        permission_issues = core.integrity.permissions_report(core.data_dir)
+        with TemporaryFile(dir=core.data_dir) as stream:
+            stream.write(b"VirusWall")
+            stream.seek(0)
+            if stream.read() != b"VirusWall":
+                permission_issues.append("Тест чтения и записи завершился ошибкой")
+    except OSError as exc:
+        permission_issues = [str(exc)]
+    check("password_dir_permissions", not permission_issues,
+          "\n".join(permission_issues) or "Чтение и запись проверены")
     check("quarantine_key", len(getattr(core.quarantine, "key", b"")) == 32)
-    journal_check = core.journal.verify()
+    try:
+        journal_check = core.journal.verify()
+    except OSError as exc:
+        journal_check = {"valid": False, "records": 0, "first_bad_index": None, "error": str(exc)}
     check("journal_integrity", journal_check["valid"], json.dumps(journal_check, ensure_ascii=False))
-    check("database_loadable", isinstance(core.signatures, object))
+    try:
+        core.signatures.validate_file()
+    except (OSError, ValueError, TypeError) as exc:
+        check("database_loadable", False, str(exc))
+    else:
+        check("database_loadable", True, "Формат и записи базы проверены")
     check("database_recovered", not core.signatures.recovered_from_backup,
           "использована резервная копия" if core.signatures.recovered_from_backup else "")
     free = None

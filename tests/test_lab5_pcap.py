@@ -33,6 +33,44 @@ def test_pcap_analysis_and_theme(tmp_path):
     assert result["flows"] == 4 and result["findings_total"] >= 3
 
 
+def test_imported_indicators_in_connections_and_pcap(tmp_path, monkeypatch):
+    from tools.build_network_indicators import build
+    from viruswall import core
+
+    ip_file = tmp_path / "ip.txt"
+    ip_file.write_text("203.0.113.10\n198.51.100.8/25\n2001:db8::/32\n", encoding="utf-8")
+    domain_file = tmp_path / "domains.txt"
+    domain_file.write_text("Bad.Example.\nbad.example\n192.0.2.7\nhttps://shared.example/path\n", encoding="utf-8")
+    indicators = tmp_path / "network_indicators.json"
+    assert build(ip_file, domain_file, indicators) == {"ips": 2, "networks": 2, "domains": 1, "skipped": {"urls": 1}}
+    monkeypatch.setattr(core, "BUNDLED_NETWORK_INDICATORS", indicators)
+    app = VirusWall(tmp_path / "data")
+    try:
+        connection = ConnectionInfo("tcp", "127.0.0.1", 5000, "198.51.100.127", 443,
+                                    "ESTABLISHED", 1, "unknown", "now")
+        snapshots = iter([[], [connection]])
+        monkeypatch.setattr(core, "list_connections", lambda: next(snapshots))
+        assert app.network_findings() == []
+        assert [finding.rule for finding in app.network_findings()[0][1]] == ["suspicious_ip"]
+        assert app.network_analyzer.indicators.contains_ip("2001:db8::a")
+        assert not app.network_analyzer.indicators.contains_ip("198.51.100.128")
+
+        pcap = tmp_path / "indicators.pcap"
+        wrpcap(str(pcap), [
+            IP(src="192.0.2.7", dst="203.0.113.10") / UDP(sport=5000, dport=53)
+            / DNS(rd=1, qd=DNSQR(qname="BAD.EXAMPLE.")),
+            IP(src="127.0.0.1", dst="198.51.100.128") / UDP(sport=5000, dport=53)
+            / DNS(rd=1, qd=DNSQR(qname="shared.example")),
+        ])
+        result = app.network_analyzer.analyze_pcap(pcap)
+        assert len(result["suspicious"]) == 1
+        assert [item["rule"] for item in result["suspicious"][0]["findings"]] == [
+            "suspicious_ip", "suspicious_ip", "suspicious_dns",
+        ]
+    finally:
+        app.lock.release()
+
+
 def test_pcap_limit_and_missing(tmp_path):
     app = VirusWall(tmp_path / "data")
     file = tmp_path / "capture.pcap"

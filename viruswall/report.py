@@ -1,9 +1,29 @@
 """Оценка результатов сканирования по размеченному тестовому набору."""
 
+from collections import Counter
 import csv
 import json
 from pathlib import Path
+from time import perf_counter
 from .models import ScanResult
+
+
+def benchmark_directory(app, path: Path, *, checkpoint=None) -> dict:
+    """Замерить полный проход файлового сканера по выбранному каталогу."""
+    counts = Counter()
+    size_bytes = 0
+    started = perf_counter()
+    for result in app.scan_directory_iter(path, checkpoint=checkpoint):
+        counts[result.status] += 1
+        size_bytes += result.size_bytes
+    if checkpoint is not None:
+        checkpoint()
+    elapsed = perf_counter() - started
+    scanned = counts["clean"] + counts["suspicious"] + counts["threat"]
+    return {"path": str(path), "elapsed": elapsed, "size_bytes": size_bytes, "scanned": scanned,
+            "files_per_second": scanned / elapsed if elapsed > 0 and scanned else None,
+            "mib_per_second": size_bytes / (1024 ** 2 * elapsed) if elapsed > 0 and scanned else None,
+            "counts": counts}
 
 
 def evaluate(results: list[ScanResult], known_threats: set[str] | None = None,

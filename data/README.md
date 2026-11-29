@@ -12,7 +12,9 @@
 | Amnesty International investigations | 270 | `apt` | CC BY 2.0 |
 | **Итого после дедупликации** | **9 655** | | |
 
-Файл имеет формат базы VirusWall (`version: 2`), содержит только SHA-256-сигнатуры и не содержит байтовых шаблонов. Имена вида `ESET.<family>`, `Stalkerware.<app>`, `Amnesty.<campaign>` показывают происхождение записи.
+Файл имеет формат базы VirusWall (`version: 2`). Имена вида `ESET.<family>`, `Stalkerware.<app>`, `Amnesty.<campaign>` показывают происхождение хэш-сигнатуры.
+
+База также включает 40 байтовых шаблонов категории `malware` из Linux Malware Detect и два шаблона категории `test`. Тестовые шаблоны основаны на [маркере EICAR](https://www.eicar.org/download-anti-malware-testfile/) и [тестовой сигнатуре ClamAV](https://raw.githubusercontent.com/Cisco-Talos/clamav/main/unit_tests/input/other_sigs/Clamav-Unit-Test-Signature.ndb). VirusWall ищет эти последовательности внутри первых 2 МиБ сканируемого файла.
 
 ## Установка
 
@@ -46,7 +48,27 @@ python tools/build_signatures.py
 
 Sanesecurity запрещает копирование и распространение своих сигнатур без разрешения. Поэтому `malwarehash.hsb` и `hackingteam.hsb` не включены в публичную базу. Их можно использовать локально, если это допускают условия правообладателя, но нельзя выкладывать в этот репозиторий.
 
+## Сетевые индикаторы
+
+VirusWall загружает `network_indicators.json` при запуске. Новые соединения сопоставляются по удалённому IP, а при захвате пакетов и разборе PCAP проверяются оба IP-адреса и DNS-имя из запроса. Для IP учитываются отдельные адреса и диапазоны CIDR. Домены из базы совпадают с полным DNS-именем без учёта регистра. Дополнительные IP и доменные суффиксы можно задать в `network_rules` в `config.json`.
+
+База собрана из списков `malicious-ip.txt` и `malicious-domains.txt` от 24 ноября 2026 года, источник указан в их заголовках. [3check.ru](https://3check.ru)
+
+Пересборка базы из исходных списков:
+
+```powershell
+python tools/build_network_indicators.py data/malicious-ip.txt data/malicious-domains.txt
+```
+
+Сборщик объединяет дубликаты и пропускает URL и некорректные строки. Путь в URL относится к конкретному ресурсу и не используется как DNS-индикатор для всего домена.
+
 ## Атрибуция и лицензии
+
+### Linux Malware Detect
+
+Сигнатуры с префиксом `LMD.` взяты из [rfxn.ndb](https://cdn.rfxn.com/downloads/rfxn.ndb) проекта [Linux Malware Detect](https://github.com/rfxn/linux-malware-detect). Copyright (C) 2002–2026 R-fx Networks. Эти записи распространяются по [GNU GPL v2](LICENSE-LMD.txt).
+
+SHA-256 снимка исходной базы — `ebc23b0035b6897c787b9dbd2249ea414c2124feae29d542b0b674d07fa1c470`. Для записей отобраны фиксированные последовательности длиной 61–128 байт с типом цели `0` и смещением `*`. Записи преобразованы в JSON, получили префикс `LMD.` и используют точное побайтовое сравнение. Варианты с одинаковым исходным именем получили суффиксы `.variantN`, чтобы сохраняться как отдельные записи при импорте. Значения последовательностей сохранены.
 
 ### ESET malware-ioc
 

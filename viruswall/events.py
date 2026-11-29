@@ -134,14 +134,30 @@ class EventJournal:
 
     def verify(self) -> dict:
         """Проверить хеш-цепочку журнала; вернуть первый повреждённый элемент."""
-        records = [item for item in self.read(limit=1_000_000, raw=True)]
         expected = GENESIS
-        for position, record in enumerate(records):
-            if record.get("prev_hash") != expected or self._chain_hash_of(record) != record.get("chain_hash"):
-                return {"valid": False, "records": len(records), "first_bad_index": position,
-                        "event_id": record.get("event_id")}
-            expected = record["chain_hash"]
-        return {"valid": True, "records": len(records), "first_bad_index": None, "event_id": None}
+        records = 0
+        first_bad_index = event_id = None
+        with self._lock:
+            try:
+                stream = self.path.open("rb")
+            except FileNotFoundError:
+                return {"valid": True, "records": 0, "first_bad_index": None, "event_id": None}
+            with stream:
+                for records, line in enumerate(stream, 1):
+                    if first_bad_index is not None:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        record = None
+                    if (isinstance(record, dict) and record.get("prev_hash") == expected
+                            and self._chain_hash_of(record) == record.get("chain_hash")):
+                        expected = record["chain_hash"]
+                    else:
+                        first_bad_index = records - 1
+                        event_id = record.get("event_id") if isinstance(record, dict) else None
+        return {"valid": first_bad_index is None, "records": records,
+                "first_bad_index": first_bad_index, "event_id": event_id}
 
     def read(self, event_type: str | None = None, source: str | None = None,
              severity: str | None = None, limit: int = 200, raw: bool = False) -> list[dict]:
