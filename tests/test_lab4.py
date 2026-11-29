@@ -43,3 +43,56 @@ def test_directory_monitor_events(tmp_path):
     file.unlink()
     assert [e.event_type for e in monitor.poll()] == ["deleted"]
     assert len(events) == 3
+
+
+def _spawn_sleeper():
+    import subprocess
+    import sys
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+
+
+def test_process_terminate_and_force():
+    monitor = ProcessMonitor()
+    child = _spawn_sleeper()
+    try:
+        result = monitor.terminate(child.pid)
+        assert result["terminated"] is True and result["force"] is False
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+
+    child = _spawn_sleeper()
+    try:
+        result = monitor.terminate(child.pid, force=True)
+        assert result["terminated"] is True and result["force"] is True
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+
+
+def test_process_terminate_guards():
+    import os
+    monitor = ProcessMonitor()
+    for pid in (1, os.getpid()):
+        try:
+            monitor.terminate(pid)
+        except ValueError:
+            continue
+        raise AssertionError(f"PID {pid} accepted")
+
+
+def test_core_logs_process_termination(tmp_path):
+    from viruswall.core import VirusWall
+    app = VirusWall(tmp_path / "data")
+    child = _spawn_sleeper()
+    try:
+        result = app.terminate_process(child.pid, force=True)
+        assert result["terminated"] is True
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+    events = app.journal.read("process_terminated")
+    assert events and events[0]["outcome"] == "completed" and events[0]["action"] == "kill"

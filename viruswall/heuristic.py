@@ -47,7 +47,7 @@ class HeuristicAnalyzer:
             rules.append(("elf_disguised", "Исполняемый ELF под другим расширением", 55))
         lowered = sample.lower()
         if any(token in lowered for token in TOKENS):
-            rules.append(("dangerous_construct", "Подозрительная команда или декодирование", 45))
+            rules.append(("dangerous_construct", "Подозрительная команда или декодирование", 65))
         if len(sample) >= 2048 and self._entropy(sample) >= 7.6 and suffix in RISKY_EXTENSIONS:
             rules.append(("packed_content", "Высокая энтропия исполняемого файла", 25))
         if os.name != "nt" and path.stat().st_mode & 0o111 and suffix in DECEPTIVE_SUFFIXES:
